@@ -975,6 +975,40 @@ ParseFfaSvcRequest (
   return EFI_SUCCESS;
 }
 
+#ifdef STMM_STACK_WATERMARK
+extern CONST volatile UINT8  StMmStackWatermarkBase[];
+
+STATIC
+VOID
+ReportStMmStackWatermark (
+  IN UINTN  Event
+  )
+{
+  STATIC UINTN  MinFree = FixedPcdGet32 (PcdStMmStackSize);
+  UINTN         Free;
+
+  // The stack grows down. Never scan above the previous low-water mark.
+  for (Free = 0; Free < MinFree; Free++) {
+    if (StMmStackWatermarkBase[Free] != 0xA5) {
+      break;
+    }
+  }
+
+  if ((Event == 0) || (Free < MinFree)) {
+    MinFree = Free;
+    DEBUG ((
+      DEBUG_ERROR,
+      "STMM_STACK event=%Lu peak=%u free=%u capacity=%u bytes\n",
+      (UINT64)Event,
+      (UINT32)(FixedPcdGet32 (PcdStMmStackSize) - Free),
+      (UINT32)Free,
+      FixedPcdGet32 (PcdStMmStackSize)
+      ));
+  }
+}
+
+#endif
+
 /**
   A loop to delegate events from SPMC.
   DelegatedEventLoop() calls ArmCallSvc() to exit to SPMC.
@@ -1000,10 +1034,19 @@ DelegatedEventLoop (
   SERVICE_TYPE            ServiceType;
   UINTN                   CommBufferAddr;
   ARM_MM_HANDLER_CONTEXT  MmHandlerContext;
+#ifdef STMM_STACK_WATERMARK
+  UINTN                   Event;
+
+  Event = 0;
+#endif
 
   CommData = NULL;
 
   while (TRUE) {
+#ifdef STMM_STACK_WATERMARK
+    // Sample initialization (event 0), then each completed event before yielding.
+    ReportStMmStackWatermark (Event++);
+#endif
     // Exit to SPMC.
     ArmCallSvc (EventCompleteSvcArgs);
     // Enter from SPMC.

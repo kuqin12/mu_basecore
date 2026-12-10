@@ -28,7 +28,14 @@
 // Define a data section to be used for setting up the
 // stack for StandaloneMm
 stmm_stack:
+#ifdef STMM_STACK_WATERMARK
+// Paint the stack in the image, before any live frames exist.
+.globl StMmStackWatermarkBase
+StMmStackWatermarkBase:
+.fill FixedPcdGet32 (PcdStMmStackSize), 1, 0xA5
+#else
 .zero FixedPcdGet32 (PcdStMmStackSize)
+#endif
 
 .text
 //
