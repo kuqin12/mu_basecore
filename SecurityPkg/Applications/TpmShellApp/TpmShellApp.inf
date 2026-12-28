@@ -38,10 +38,13 @@
   BaseCryptLib
   BaseMemoryLib
   IntrinsicLib
+  MemoryAllocationLib
   ShellLib
+  TimerLib
   UefiApplicationEntryPoint
   UefiBootServicesTableLib
   UefiLib
 
 [Protocols]
+  gEfiRngProtocolGuid                  ## CONSUMES
   gEfiTcg2ProtocolGuid                 ## CONSUMES

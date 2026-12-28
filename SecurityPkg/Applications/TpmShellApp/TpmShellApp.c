@@ -11,13 +11,16 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
 
 #include <Uefi.h>
 
+#include <Protocol/Rng.h>
 #include <Protocol/Tcg2Protocol.h>
 #include <IndustryStandard/Tpm20.h>
 #include <IndustryStandard/UefiTcgPlatform.h>
 #include <Library/BaseLib.h>
 #include <Library/BaseMemoryLib.h>
 #include <Library/BaseCryptLib.h>
+#include <Library/MemoryAllocationLib.h>
 #include <Library/ShellLib.h>
+#include <Library/TimerLib.h>
 #include <Library/UefiApplicationEntryPoint.h>
 #include <Library/UefiBootServicesTableLib.h>
 #include <Library/UefiLib.h>
@@ -31,18 +34,24 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
 // Offset to the first digest byte in a TPM2_PCR_Read response.
 #define TPM2_PCR_READ_RSP_DIGEST_OFFSET  30
 
+#define TPM2_PCR_EXTEND_FIXED_SIZE  33
+#define TPM2_PCR_EXTEND_RSP_SIZE    19
+#define TPM_PERF_ITERATIONS         1000
+#define TPM_PERF_PCR_INDEX          15
+
 typedef struct {
   UINT32         HashMask;
   UINT16         AlgId;
+  UINT16         DigestSize;
   CONST CHAR8    *Name;
 } HASH_ALG_INFO;
 
 STATIC CONST HASH_ALG_INFO  mHashAlgTable[] = {
-  { EFI_TCG2_BOOT_HASH_ALG_SHA1,    TPM_ALG_SHA1,    "SHA1"    },
-  { EFI_TCG2_BOOT_HASH_ALG_SHA256,  TPM_ALG_SHA256,  "SHA256"  },
-  { EFI_TCG2_BOOT_HASH_ALG_SHA384,  TPM_ALG_SHA384,  "SHA384"  },
-  { EFI_TCG2_BOOT_HASH_ALG_SHA512,  TPM_ALG_SHA512,  "SHA512"  },
-  { EFI_TCG2_BOOT_HASH_ALG_SM3_256, TPM_ALG_SM3_256, "SM3_256" },
+  { EFI_TCG2_BOOT_HASH_ALG_SHA1,    TPM_ALG_SHA1,    SHA1_DIGEST_SIZE,    "SHA1"    },
+  { EFI_TCG2_BOOT_HASH_ALG_SHA256,  TPM_ALG_SHA256,  SHA256_DIGEST_SIZE,  "SHA256"  },
+  { EFI_TCG2_BOOT_HASH_ALG_SHA384,  TPM_ALG_SHA384,  SHA384_DIGEST_SIZE,  "SHA384"  },
+  { EFI_TCG2_BOOT_HASH_ALG_SHA512,  TPM_ALG_SHA512,  SHA512_DIGEST_SIZE,  "SHA512"  },
+  { EFI_TCG2_BOOT_HASH_ALG_SM3_256, TPM_ALG_SM3_256, SM3_256_DIGEST_SIZE, "SM3_256" },
 };
 
 // Event type name lookup table.
@@ -659,6 +668,293 @@ ReadPcrValue (
   return EFI_SUCCESS;
 }
 
+STATIC
+VOID
+AppendUint16 (
+  IN OUT UINT8  **Buffer,
+  IN     UINT16 Value
+  )
+{
+  Value = SwapBytes16 (Value);
+  CopyMem (*Buffer, &Value, sizeof (Value));
+  *Buffer += sizeof (Value);
+}
+
+STATIC
+VOID
+AppendUint32 (
+  IN OUT UINT8  **Buffer,
+  IN     UINT32 Value
+  )
+{
+  Value = SwapBytes32 (Value);
+  CopyMem (*Buffer, &Value, sizeof (Value));
+  *Buffer += sizeof (Value);
+}
+
+STATIC
+UINT32
+BuildPcrExtendCommand (
+  IN  UINT16  AlgId,
+  IN  UINT16  DigestSize,
+  IN  UINT8   *Digest,
+  OUT UINT8   *Command
+  )
+{
+  UINT8   *Current;
+  UINT32  CommandSize;
+
+  CommandSize = TPM2_PCR_EXTEND_FIXED_SIZE + DigestSize;
+  Current     = Command;
+  AppendUint16 (&Current, TPM_ST_SESSIONS);
+  AppendUint32 (&Current, CommandSize);
+  AppendUint32 (&Current, TPM_CC_PCR_Extend);
+  AppendUint32 (&Current, TPM_PERF_PCR_INDEX);
+  AppendUint32 (&Current, 9);
+  AppendUint32 (&Current, TPM_RS_PW);
+  AppendUint16 (&Current, 0);
+  *Current++ = 0;
+  AppendUint16 (&Current, 0);
+  AppendUint32 (&Current, 1);
+  AppendUint16 (&Current, AlgId);
+  CopyMem (Current, Digest, DigestSize);
+
+  return (UINT32)(Current + DigestSize - Command);
+}
+
+STATIC
+INTN
+EFIAPI
+CompareUint64 (
+  IN CONST VOID  *Buffer1,
+  IN CONST VOID  *Buffer2
+  )
+{
+  CONST UINT64  *Value1;
+  CONST UINT64  *Value2;
+
+  Value1 = Buffer1;
+  Value2 = Buffer2;
+  return (*Value1 > *Value2) - (*Value1 < *Value2);
+}
+
+STATIC
+VOID
+PrintLatency (
+  IN CONST CHAR16  *Name,
+  IN UINT64        Nanoseconds
+  )
+{
+  Print (
+    L"  %-13s %Lu.%03Lu ms\n",
+    Name,
+    Nanoseconds / 1000000,
+    (Nanoseconds % 1000000) / 1000
+    );
+}
+
+STATIC
+EFI_STATUS
+BenchmarkPcrExtend (
+  IN EFI_TCG2_PROTOCOL  *Tcg2Protocol,
+  IN EFI_RNG_PROTOCOL   *RngProtocol,
+  IN CONST HASH_ALG_INFO  *Algorithm
+  )
+{
+  EFI_STATUS  Status;
+  UINT16      DigestSize;
+  UINT8       *RandomData;
+  UINT64      *Samples;
+  UINT64      *SortedSamples;
+  UINT64      SortBuffer;
+  UINT8       Command[TPM2_PCR_EXTEND_FIXED_SIZE + MAX_DIGEST_SIZE];
+  UINT8       Response[TPM2_PCR_EXTEND_RSP_SIZE];
+  UINT32      CommandSize;
+  UINT32      ResponseCode;
+  UINTN       Index;
+  UINT64      Start;
+  UINT64      End;
+  UINT64      Sum;
+  UINT64      FirstTenSum;
+  UINTN       Bins[6];
+
+  DigestSize = Algorithm->DigestSize;
+  if ((DigestSize == 0) || (DigestSize > MAX_DIGEST_SIZE)) {
+    return EFI_UNSUPPORTED;
+  }
+
+  RandomData   = AllocatePool (TPM_PERF_ITERATIONS * DigestSize);
+  Samples      = AllocatePool (TPM_PERF_ITERATIONS * sizeof (*Samples));
+  SortedSamples = AllocatePool (TPM_PERF_ITERATIONS * sizeof (*SortedSamples));
+  if ((RandomData == NULL) || (Samples == NULL) || (SortedSamples == NULL)) {
+    Status = EFI_OUT_OF_RESOURCES;
+    goto Exit;
+  }
+
+  for (Index = 0; Index < TPM_PERF_ITERATIONS; Index++) {
+    Status = RngProtocol->GetRNG (
+                            RngProtocol,
+                            NULL,
+                            DigestSize,
+                            RandomData + (Index * DigestSize)
+                            );
+    if (EFI_ERROR (Status)) {
+      Print (L"%a random-data generation failed at iteration %u - %r\n", Algorithm->Name, Index + 1, Status);
+      goto Exit;
+    }
+  }
+
+  ZeroMem (Bins, sizeof (Bins));
+  Sum         = 0;
+  FirstTenSum = 0;
+  Print (L"\n%a PCR %u, %u synchronous extends:\n", Algorithm->Name, TPM_PERF_PCR_INDEX, TPM_PERF_ITERATIONS);
+  for (Index = 0; Index < TPM_PERF_ITERATIONS; Index++) {
+    CommandSize = BuildPcrExtendCommand (
+                    Algorithm->AlgId,
+                    DigestSize,
+                    RandomData + (Index * DigestSize),
+                    Command
+                    );
+    ZeroMem (Response, sizeof (Response));
+
+    Start  = GetPerformanceCounter ();
+    Status = Tcg2Protocol->SubmitCommand (
+                             Tcg2Protocol,
+                             CommandSize,
+                             Command,
+                             sizeof (Response),
+                             Response
+                             );
+    End = GetPerformanceCounter ();
+    if (EFI_ERROR (Status)) {
+      Print (L"  SubmitCommand failed at iteration %u - %r\n", Index + 1, Status);
+      goto Exit;
+    }
+
+    ResponseCode = SwapBytes32 (*(UINT32 *)(Response + 6));
+    if (ResponseCode != TPM_RC_SUCCESS) {
+      Print (L"  TPM error at iteration %u - 0x%08x\n", Index + 1, ResponseCode);
+      Status = EFI_DEVICE_ERROR;
+      goto Exit;
+    }
+
+    Samples[Index] = GetTimeInNanoSecond (End - Start);
+    Sum            += Samples[Index];
+    if (Index < 10) {
+      FirstTenSum += Samples[Index];
+    }
+
+    if (Samples[Index] < 1000000) {
+      Bins[0]++;
+    } else if (Samples[Index] < 5000000) {
+      Bins[1]++;
+    } else if (Samples[Index] < 9000000) {
+      Bins[2]++;
+    } else if (Samples[Index] < 11000000) {
+      Bins[3]++;
+    } else if (Samples[Index] < 20000000) {
+      Bins[4]++;
+    } else {
+      Bins[5]++;
+    }
+  }
+
+  CopyMem (SortedSamples, Samples, TPM_PERF_ITERATIONS * sizeof (*Samples));
+  QuickSort (
+    SortedSamples,
+    TPM_PERF_ITERATIONS,
+    sizeof (*SortedSamples),
+    CompareUint64,
+    &SortBuffer
+    );
+
+  PrintLatency (L"first", Samples[0]);
+  PrintLatency (L"mean", Sum / TPM_PERF_ITERATIONS);
+  PrintLatency (L"median", SortedSamples[TPM_PERF_ITERATIONS / 2]);
+  PrintLatency (L"p90", SortedSamples[(TPM_PERF_ITERATIONS * 90) / 100]);
+  PrintLatency (L"p95", SortedSamples[(TPM_PERF_ITERATIONS * 95) / 100]);
+  PrintLatency (L"p99", SortedSamples[(TPM_PERF_ITERATIONS * 99) / 100]);
+  PrintLatency (L"min", SortedSamples[0]);
+  PrintLatency (L"max", SortedSamples[TPM_PERF_ITERATIONS - 1]);
+  PrintLatency (L"first 10 mean", FirstTenSum / 10);
+  PrintLatency (L"11-1000 mean", (Sum - FirstTenSum) / (TPM_PERF_ITERATIONS - 10));
+  Print (
+    L"  bins (ms) <1=%u 1-5=%u 5-9=%u 9-11=%u 11-20=%u >=20=%u\n",
+    Bins[0],
+    Bins[1],
+    Bins[2],
+    Bins[3],
+    Bins[4],
+    Bins[5]
+    );
+  Status = EFI_SUCCESS;
+
+Exit:
+  if (SortedSamples != NULL) {
+    FreePool (SortedSamples);
+  }
+
+  if (Samples != NULL) {
+    FreePool (Samples);
+  }
+
+  if (RandomData != NULL) {
+    FreePool (RandomData);
+  }
+
+  return Status;
+}
+
+STATIC
+EFI_STATUS
+RunPcrExtendBenchmark (
+  IN EFI_TCG2_PROTOCOL  *Tcg2Protocol
+  )
+{
+  EFI_STATUS                        Status;
+  EFI_RNG_PROTOCOL                  *RngProtocol;
+  EFI_TCG2_BOOT_SERVICE_CAPABILITY  Capability;
+  UINTN                             Index;
+  BOOLEAN                           RanBenchmark;
+
+  Status = gBS->LocateProtocol (&gEfiRngProtocolGuid, NULL, (VOID **)&RngProtocol);
+  if (EFI_ERROR (Status)) {
+    Print (L"RNG Protocol not found - %r\n", Status);
+    return Status;
+  }
+
+  Capability.Size = sizeof (Capability);
+  Status          = Tcg2Protocol->GetCapability (Tcg2Protocol, &Capability);
+  if (EFI_ERROR (Status)) {
+    Print (L"GetCapability failed - %r\n", Status);
+    return Status;
+  }
+
+  RanBenchmark = FALSE;
+  for (Index = 0; Index < ARRAY_SIZE (mHashAlgTable); Index++) {
+    if ((mHashAlgTable[Index].AlgId != TPM_ALG_SHA1) &&
+        (mHashAlgTable[Index].AlgId != TPM_ALG_SHA256) &&
+        (mHashAlgTable[Index].AlgId != TPM_ALG_SHA384))
+    {
+      continue;
+    }
+
+    if ((Capability.ActivePcrBanks & mHashAlgTable[Index].HashMask) == 0) {
+      Print (L"%a skipped: PCR bank is not active.\n", mHashAlgTable[Index].Name);
+      continue;
+    }
+
+    Status = BenchmarkPcrExtend (Tcg2Protocol, RngProtocol, &mHashAlgTable[Index]);
+    if (EFI_ERROR (Status)) {
+      return Status;
+    }
+
+    RanBenchmark = TRUE;
+  }
+
+  return RanBenchmark ? EFI_SUCCESS : EFI_NOT_FOUND;
+}
+
 /**
   Replay the TCG2 event log and verify against actual TPM PCR values.
 
@@ -867,6 +1163,7 @@ PrintUsage (
   Print (L"  TpmShellApp logall           - Enable all supported PCR banks\n");
   Print (L"  TpmShellApp eventlog         - Dump the TCG2 event log\n");
   Print (L"  TpmShellApp replay           - Replay event log and verify PCRs\n");
+  Print (L"  TpmShellApp perf             - Benchmark 1,000 PCR 15 extends per active SHA bank\n");
   Print (L"  TpmShellApp lastresponse     - Show last SetActivePcrBanks result\n");
   Print (L"\n");
   Print (L"PCR bank bitmask values:\n");
@@ -938,6 +1235,9 @@ TpmShellAppEntry (
     Print (L"  TPM 2.0 may not be enabled on this platform.\n");
     goto Exit;
   }
+
+  Print (L"\n[TPM2_PCR_Extend Performance]\n");
+  Status = RunPcrExtendBenchmark (Tcg2Protocol);
 
   // Dispatch based on command.
   if (StrCmp (Command, L"help") == 0) {
