@@ -49,6 +49,62 @@ UINTN       mFreeMapStack = 0;
 LIST_ENTRY  mFreeMemoryMapEntryList = INITIALIZE_LIST_HEAD_VARIABLE (mFreeMemoryMapEntryList);
 
 /**
+  Log a successful page operation and the current MM memory usage.
+
+  Totals cover regions currently registered in gMemoryMap, including reserved
+  regions and pages backing pools and memory-map descriptors. Individual pool
+  allocations that do not allocate or free backing pages are not reported.
+
+  @param[in]  Operation      The page operation being reported.
+  @param[in]  Memory         Base address affected by the operation.
+  @param[in]  NumberOfPages  Number of pages affected by the operation.
+**/
+STATIC
+VOID
+DumpMmPageUsage (
+  IN CONST CHAR8           *Operation,
+  IN EFI_PHYSICAL_ADDRESS  Memory,
+  IN UINTN                 NumberOfPages
+  )
+{
+  DEBUG_CODE_BEGIN ();
+  LIST_ENTRY  *Link;
+  MEMORY_MAP  *Entry;
+  UINT64      Pages;
+  UINT64      UsedPages;
+  UINT64      FreePages;
+
+  if (!DebugPrintEnabled () || !DebugPrintLevelEnabled (DEBUG_INFO)) {
+    return;
+  }
+
+  UsedPages = 0;
+  FreePages = 0;
+  for (Link = gMemoryMap.ForwardLink; Link != &gMemoryMap; Link = Link->ForwardLink) {
+    Entry = CR (Link, MEMORY_MAP, Link, MEMORY_MAP_SIGNATURE);
+    Pages = TRUNCATE_TO_PAGES (Entry->End - Entry->Start + 1);
+    if (Entry->Type == EfiConventionalMemory) {
+      FreePages += Pages;
+    } else {
+      UsedPages += Pages;
+    }
+  }
+
+  DEBUG ((
+    DEBUG_INFO,
+    "MM Pages: %a Address=0x%016lx Pages=%Lu Bytes=%Lu UsedPages=%Lu FreePages=%Lu TotalPages=%Lu\n",
+    Operation,
+    Memory,
+    (UINT64)NumberOfPages,
+    EFI_PAGES_TO_SIZE ((UINT64)NumberOfPages),
+    UsedPages,
+    FreePages,
+    UsedPages + FreePages
+    ));
+  DEBUG_CODE_END ();
+}
+
+/**
   Allocates pages from the memory map.
 
   @param[in]   Type                   The type of allocation to perform.
@@ -640,6 +696,7 @@ MmInternalAllocatePagesEx (
   // Update MmMemoryMap here.
   //
   ConvertMmMemoryMapEntry (MemoryType, *Memory, NumberOfPages, AddRegion);
+  DumpMmPageUsage ("Allocate", *Memory, NumberOfPages);
   if (!AddRegion) {
     CoreFreeMemoryMapStack ();
   }
@@ -809,6 +866,7 @@ MmInternalFreePagesEx (
   // Update MmMemoryMap here.
   //
   ConvertMmMemoryMapEntry (EfiConventionalMemory, Memory, NumberOfPages, AddRegion);
+  DumpMmPageUsage (AddRegion ? "AddRegion" : "Free", Memory, NumberOfPages);
   if (!AddRegion) {
     CoreFreeMemoryMapStack ();
   }
