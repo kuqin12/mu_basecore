@@ -3224,6 +3224,292 @@ InstallTcg2 (
   return Status;
 }
 
+STATIC
+CONST CHAR8 *
+TpmAlgorithmName (
+  IN TPM_ALG_ID  Algorithm
+  )
+{
+  switch (Algorithm) {
+    case TPM_ALG_RSA:
+      return "rsa";
+    case 0x0003:
+      return "tdes";
+    case TPM_ALG_SHA1:
+      return "sha1";
+    case TPM_ALG_HMAC:
+      return "hmac";
+    case TPM_ALG_AES:
+      return "aes";
+    case TPM_ALG_MGF1:
+      return "mgf1";
+    case TPM_ALG_KEYEDHASH:
+      return "keyedhash";
+    case TPM_ALG_XOR:
+      return "xor";
+    case TPM_ALG_SHA256:
+      return "sha256";
+    case TPM_ALG_SHA384:
+      return "sha384";
+    case TPM_ALG_SHA512:
+      return "sha512";
+    case TPM_ALG_NULL:
+      return "null";
+    case TPM_ALG_SM3_256:
+      return "sm3-256";
+    case TPM_ALG_SM4:
+      return "sm4";
+    case TPM_ALG_RSASSA:
+      return "rsassa";
+    case TPM_ALG_RSAES:
+      return "rsaes";
+    case TPM_ALG_RSAPSS:
+      return "rsapss";
+    case TPM_ALG_OAEP:
+      return "oaep";
+    case TPM_ALG_ECDSA:
+      return "ecdsa";
+    case TPM_ALG_ECDH:
+      return "ecdh";
+    case TPM_ALG_ECDAA:
+      return "ecdaa";
+    case TPM_ALG_SM2:
+      return "sm2";
+    case TPM_ALG_ECSCHNORR:
+      return "ecschnorr";
+    case TPM_ALG_ECMQV:
+      return "ecmqv";
+    case TPM_ALG_KDF1_SP800_56a:
+      return "kdf1-sp800-56a";
+    case TPM_ALG_KDF2:
+      return "kdf2";
+    case TPM_ALG_KDF1_SP800_108:
+      return "kdf1-sp800-108";
+    case TPM_ALG_ECC:
+      return "ecc";
+    case TPM_ALG_SYMCIPHER:
+      return "symcipher";
+    case 0x0026:
+      return "camellia";
+    case 0x0027:
+      return "sha3-256";
+    case 0x0028:
+      return "sha3-384";
+    case 0x0029:
+      return "sha3-512";
+    case 0x003F:
+      return "cmac";
+    case TPM_ALG_CTR:
+      return "ctr";
+    case TPM_ALG_OFB:
+      return "ofb";
+    case TPM_ALG_CBC:
+      return "cbc";
+    case TPM_ALG_CFB:
+      return "cfb";
+    case TPM_ALG_ECB:
+      return "ecb";
+    default:
+      return "unknown";
+  }
+}
+
+STATIC
+CONST CHAR8 *
+TpmEccCurveName (
+  IN TPM_ECC_CURVE  Curve
+  )
+{
+  switch (Curve) {
+    case TPM_ECC_NIST_P192:
+      return "ecc-nist-p192";
+    case TPM_ECC_NIST_P224:
+      return "ecc-nist-p224";
+    case TPM_ECC_NIST_P256:
+      return "ecc-nist-p256";
+    case TPM_ECC_NIST_P384:
+      return "ecc-nist-p384";
+    case TPM_ECC_NIST_P521:
+      return "ecc-nist-p521";
+    case TPM_ECC_BN_P256:
+      return "ecc-bn-p256";
+    case TPM_ECC_BN_P638:
+      return "ecc-bn-p638";
+    case TPM_ECC_SM2_P256:
+      return "ecc-sm2-p256";
+    case TPM_ECC_BP_P512_R1:
+      return "ecc-bp-p512-r1";
+    default:
+      return "unknown";
+  }
+}
+
+STATIC
+VOID
+DumpTpmAlgorithms (
+  VOID
+  )
+{
+  EFI_STATUS            Status;
+  TPMI_YES_NO           MoreData;
+  TPMS_CAPABILITY_DATA  CapabilityData;
+  TPM_ALG_ID            Algorithm;
+  UINT32                AlgorithmProperties;
+  UINT32                Count;
+  UINT32                Index;
+  UINT32                Property;
+
+  Property = TPM_ALG_FIRST;
+  do {
+    Status = Tpm2GetCapability (
+               TPM_CAP_ALGS,
+               Property,
+               MAX_CAP_ALGS,
+               &MoreData,
+               &CapabilityData
+               );
+    if (EFI_ERROR (Status)) {
+      DEBUG ((DEBUG_ERROR, "TPM capabilities: TPM_CAP_ALGS query failed: %r\n", Status));
+      return;
+    }
+
+    Count = SwapBytes32 (CapabilityData.data.algorithms.count);
+    if ((Count > MAX_CAP_ALGS) || ((Count == 0) && (MoreData != NO))) {
+      DEBUG ((DEBUG_ERROR, "TPM capabilities: invalid algorithm count %u (more=%u)\n", Count, MoreData));
+      return;
+    }
+
+    if (Count == 0) {
+      break;
+    }
+
+    for (Index = 0; Index < Count; Index++) {
+      Algorithm = SwapBytes16 (CapabilityData.data.algorithms.algProperties[Index].alg);
+      AlgorithmProperties = SwapBytes32 (
+                              ReadUnaligned32 (
+                                (UINT32 *)&CapabilityData.data.algorithms.algProperties[Index].algProperties
+                                )
+                              );
+      DEBUG ((
+        DEBUG_INFO,
+        "  algorithm: %a (0x%04x), attributes=0x%08x\n",
+        TpmAlgorithmName (Algorithm),
+        Algorithm,
+        AlgorithmProperties
+        ));
+    }
+
+    Property = (UINT32)Algorithm + 1;
+  } while (MoreData != NO);
+}
+
+STATIC
+VOID
+DumpTpmEccCurves (
+  VOID
+  )
+{
+  EFI_STATUS            Status;
+  TPMI_YES_NO           MoreData;
+  TPMS_CAPABILITY_DATA  CapabilityData;
+  TPM_ECC_CURVE         Curve;
+  UINT32                Count;
+  UINT32                Index;
+  UINT32                Property;
+
+  Property = TPM_ECC_NONE;
+  do {
+    Status = Tpm2GetCapability (
+               TPM_CAP_ECC_CURVES,
+               Property,
+               MAX_ECC_CURVES,
+               &MoreData,
+               &CapabilityData
+               );
+    if (EFI_ERROR (Status)) {
+      DEBUG ((DEBUG_ERROR, "TPM capabilities: TPM_CAP_ECC_CURVES query failed: %r\n", Status));
+      return;
+    }
+
+    Count = SwapBytes32 (CapabilityData.data.eccCurves.count);
+    if ((Count > MAX_ECC_CURVES) || ((Count == 0) && (MoreData != NO))) {
+      DEBUG ((DEBUG_ERROR, "TPM capabilities: invalid ECC curve count %u (more=%u)\n", Count, MoreData));
+      return;
+    }
+
+    if (Count == 0) {
+      break;
+    }
+
+    for (Index = 0; Index < Count; Index++) {
+      Curve = SwapBytes16 (CapabilityData.data.eccCurves.eccCurves[Index]);
+      DEBUG ((DEBUG_INFO, "  curve: %a (0x%04x)\n", TpmEccCurveName (Curve), Curve));
+    }
+
+    Property = (UINT32)Curve + 1;
+  } while (MoreData != NO);
+}
+
+STATIC
+VOID
+DumpTpmPcrBanks (
+  VOID
+  )
+{
+  EFI_STATUS          Status;
+  TPML_PCR_SELECTION  Pcrs;
+  CHAR8               Selection[(PCR_SELECT_MAX * 2) + 1];
+  UINTN               BankIndex;
+  UINTN               ByteIndex;
+
+  Status = Tpm2GetCapabilityPcrs (&Pcrs);
+  if (EFI_ERROR (Status)) {
+    DEBUG ((DEBUG_ERROR, "TPM capabilities: TPM_CAP_PCRS query failed: %r\n", Status));
+    return;
+  }
+
+  for (BankIndex = 0; BankIndex < Pcrs.count; BankIndex++) {
+    for (ByteIndex = 0; ByteIndex < Pcrs.pcrSelections[BankIndex].sizeofSelect; ByteIndex++) {
+      AsciiSPrint (
+        &Selection[ByteIndex * 2],
+        sizeof (Selection) - (ByteIndex * 2),
+        "%02x",
+        Pcrs.pcrSelections[BankIndex].pcrSelect[ByteIndex]
+        );
+    }
+
+    Selection[ByteIndex * 2] = '\0';
+    DEBUG ((
+      DEBUG_INFO,
+      "  PCR bank: %a (0x%04x), active=%a, selection=%a\n",
+      TpmAlgorithmName (Pcrs.pcrSelections[BankIndex].hash),
+      Pcrs.pcrSelections[BankIndex].hash,
+      IsZeroBuffer (
+        Pcrs.pcrSelections[BankIndex].pcrSelect,
+        Pcrs.pcrSelections[BankIndex].sizeofSelect
+        ) ? "no" : "yes",
+      Selection
+      ));
+  }
+}
+
+/**
+  Dump the TPM capabilities that correspond to the swtpm algorithm profile and
+  PCR-bank configuration.
+**/
+STATIC
+VOID
+DumpTpmCapabilities (
+  VOID
+  )
+{
+  DEBUG ((DEBUG_INFO, "TPM capability dump begin\n"));
+  DumpTpmAlgorithms ();
+  DumpTpmEccCurves ();
+  DumpTpmPcrBanks ();
+  DEBUG ((DEBUG_INFO, "TPM capability dump end\n"));
+}
+
 /**
   The driver's entry point. It publishes EFI Tcg2 Protocol.
 
@@ -3269,6 +3555,8 @@ DriverEntry (
     DEBUG ((DEBUG_ERROR, "TPM2 not detected!\n"));
     return Status;
   }
+
+  DumpTpmCapabilities ();
 
   //
   // Fill information
@@ -3319,6 +3607,8 @@ DriverEntry (
   Status = Tpm2GetCapabilitySupportedAndActivePcrs (&TpmHashAlgorithmBitmap, &ActivePCRBanks);
   DEBUG ((DEBUG_INFO, "TpmHashAlgorithmBitmap = 0x%X, ActivePCRBanks = 0x%X\n", TpmHashAlgorithmBitmap, ActivePCRBanks));   // MU_CHANGE
   ASSERT_EFI_ERROR (Status);
+
+  // 
 
   mTcgDxeData.BsCap.HashAlgorithmBitmap = TpmHashAlgorithmBitmap & PcdGet32 (PcdTcg2HashAlgorithmBitmap);
   mTcgDxeData.BsCap.ActivePcrBanks      = ActivePCRBanks & PcdGet32 (PcdTcg2HashAlgorithmBitmap);
